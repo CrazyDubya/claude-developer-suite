@@ -27,6 +27,18 @@ pip install -r requirements/forge.txt
 cd apps/artifacts/app-analyzer && npm install
 ```
 
+The Telegram bridge loads chromadb and sentence-transformers only when vector memory starts. To run it without them, pass `--no-embeddings`, set `BRIDGE_NO_EMBEDDINGS=1`, or put `"enable_vector_memory": false` in `~/.claude-bridge/config.json`. The bridge also scrubs bot tokens and API keys from its log output.
+
+## Checks
+
+```bash
+python3 scripts/validate_manifests.py              # skills, agents, requirement pins
+python3 scripts/validate_manifests.py --format json --strict
+python3 -m pytest -q tests
+```
+
+`validate_manifests.py` is stdlib-only. It checks that every `SKILL.md` and agent file has a `name` and `description`, that skill names match their folder, that no two share a name, and that no package is pinned to two different exact versions. Differing lower bounds are warnings, which `--strict` turns into failures.
+
 ## Provenance
 
 Clean-copy consolidation from six repos (histories 1–10 commits; subtree added nothing). Full source→destination mapping in `docs/PROVENANCE.md`. Source repos were archived, never deleted.

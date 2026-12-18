@@ -33,8 +33,11 @@ class SkillDB:
     @contextmanager
     def get_connection(self):
         """Context manager for database connections."""
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row  # Return rows as dictionaries
+        # Wait for a concurrent writer (e.g. a skill logging an execution while
+        # the dashboard reads) instead of failing at once with "database is locked".
+        conn.execute('PRAGMA busy_timeout = 5000')
         try:
             yield conn
         finally:
