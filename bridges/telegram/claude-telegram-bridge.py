@@ -81,13 +81,51 @@ for d in [CONFIG_DIR, INCOMING_DIR, ATTACHMENTS_DIR, SKILLS_DIR, CHROMA_DIR, DRE
 
 # ============ LOGGING SETUP ============
 
+import re as _re
+
+# Telegram bot tokens look like "123456789:AA..." and appear in every API URL
+# (https://api.telegram.org/bot<token>/...). httpx logs request URLs at INFO, so
+# without this filter the token lands in bridge.log in plain text.
+_SECRET_PATTERNS = [
+    (_re.compile(r'bot\d{5,}:[A-Za-z0-9_-]{20,}'), 'bot<redacted>'),
+    (_re.compile(r'\b\d{5,}:AA[A-Za-z0-9_-]{20,}'), '<redacted-telegram-token>'),
+    (_re.compile(r'sk-ant-[A-Za-z0-9_-]{10,}'), '<redacted-anthropic-key>'),
+    (_re.compile(r'sk-[A-Za-z0-9]{20,}'), '<redacted-api-key>'),
+    (_re.compile(r'gh[pousr]_[A-Za-z0-9]{20,}'), '<redacted-github-token>'),
+]
+
+
+def redact_secrets(text: str) -> str:
+    """Replace known secret shapes (bot tokens, API keys) with placeholders."""
+    for pattern, replacement in _SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+class SecretRedactingFilter(logging.Filter):
+    """Logging filter that scrubs secrets from the final formatted message."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            return True
+        cleaned = redact_secrets(message)
+        if cleaned != message:
+            record.msg = cleaned
+            record.args = None
+        return True
+
+
+_redact_filter = SecretRedactingFilter()
+_log_handlers = [logging.FileHandler(LOG_FILE), logging.StreamHandler(sys.stdout)]
+for _handler in _log_handlers:
+    _handler.addFilter(_redact_filter)
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s [%(levelname)s] %(message)s',
-    handlers=[
-        logging.FileHandler(LOG_FILE),
-        logging.StreamHandler(sys.stdout)
-    ]
+    handlers=_log_handlers
 )
 logger = logging.getLogger(__name__)
 
@@ -126,6 +164,16 @@ class ResearchState(Enum):
 
 # ============ DATA MODELS ============
 
+def embeddings_disabled_by_env_or_args(argv: Optional[List[str]] = None,
+                                       environ: Optional[Dict[str, str]] = None) -> bool:
+    """True when --no-embeddings was passed or BRIDGE_NO_EMBEDDINGS is truthy."""
+    argv = sys.argv[1:] if argv is None else argv
+    environ = os.environ if environ is None else environ
+    if '--no-embeddings' in argv:
+        return True
+    return environ.get('BRIDGE_NO_EMBEDDINGS', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
 @dataclass
 class BridgeConfig:
     telegram_bot_token: str
@@ -143,6 +191,9 @@ class BridgeConfig:
     dream_max_clusters: int = 10
     research_max_cycles: int = 3
     research_max_urls: int = 10
+    # Set false (or BRIDGE_NO_EMBEDDINGS=1, or --no-embeddings) to skip loading
+    # chromadb + sentence-transformers; semantic memory is then simply unavailable.
+    enable_vector_memory: bool = True
 
     @classmethod
     def load(cls) -> 'BridgeConfig':
@@ -153,6 +204,9 @@ class BridgeConfig:
 
         config_data['telegram_bot_token'] = os.getenv('TELEGRAM_BOT_TOKEN', config_data.get('telegram_bot_token', ''))
         config_data['allowed_chat_id'] = os.getenv('ALLOWED_CHAT_ID', config_data.get('allowed_chat_id', ''))
+
+        if embeddings_disabled_by_env_or_args():
+            config_data['enable_vector_memory'] = False
 
         if not config_data['telegram_bot_token'] or not config_data['allowed_chat_id']:
             raise ValueError("Missing required configuration: TELEGRAM_BOT_TOKEN and ALLOWED_CHAT_ID")
@@ -582,9 +636,10 @@ class VectorMemory:
     Temporal decay ensures old memories fade unless marked important.
     """
 
-    def __init__(self, db: DatabaseManager, decay_lambda: float = 0.01):
+    def __init__(self, db: DatabaseManager, decay_lambda: float = 0.01, enabled: bool = True):
         self.db = db
         self.decay_lambda = decay_lambda
+        self.enabled = enabled
         self._collection = None
         self._embed_model = None
         self._available = False
@@ -595,6 +650,10 @@ class VectorMemory:
         if self._init_attempted:
             return self._available
         self._init_attempted = True
+        if not self.enabled:
+            logger.info("Vector memory disabled (--no-embeddings / BRIDGE_NO_EMBEDDINGS); "
+                        "skipping chromadb and sentence-transformers")
+            return False
 
         try:
             result = await asyncio.to_thread(self._sync_initialize)
@@ -2880,7 +2939,8 @@ Decay rate: {self.config.memory_decay_lambda}""")
         await self.claude.start_session()
 
         # Vector Memory
-        self.memory = VectorMemory(self.db, self.config.memory_decay_lambda)
+        self.memory = VectorMemory(self.db, self.config.memory_decay_lambda,
+                                   enabled=self.config.enable_vector_memory)
         mem_ok = await self.memory.initialize()
         logger.info(f"Vector memory: {'✅' if mem_ok else '❌'}")
 
